@@ -357,7 +357,7 @@ public partial class MainWindow : Window
         TodayWordsText.Text = FormatWordLabel(snapshot.TodayWords);
         MonthWordsText.Text = FormatWordLabel(snapshot.CurrentMonthWords);
         TotalWordsText.Text = FormatWordLabel(snapshot.OneYearWords);
-        AverageWordsText.Text = FormatWordLabel(snapshot.AverageWordsPerDay);
+        AverageWordsText.Text = $"{snapshot.WordsPerMinute:N0} WPM";
         UpdatePromptHistory(snapshot.PromptHistory);
     }
 

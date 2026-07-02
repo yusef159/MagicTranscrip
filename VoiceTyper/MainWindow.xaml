@@ -233,8 +233,8 @@
 
                                     <Border Grid.Row="1" Grid.Column="1" Margin="8,8,0,0" Style="{StaticResource VTStatCardStyle}">
                                         <StackPanel>
-                                            <TextBlock Text="Avg / day" Style="{StaticResource VTSecondaryTextStyle}"/>
-                                            <TextBlock x:Name="AverageWordsText" Text="0 words" Style="{StaticResource VTStatValueTextStyle}"/>
+                                            <TextBlock Text="WPM" Style="{StaticResource VTSecondaryTextStyle}"/>
+                                            <TextBlock x:Name="AverageWordsText" Text="0 WPM" Style="{StaticResource VTStatValueTextStyle}"/>
                                         </StackPanel>
                                     </Border>
                                 </Grid>

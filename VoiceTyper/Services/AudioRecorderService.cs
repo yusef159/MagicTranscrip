@@ -4,6 +4,8 @@ namespace VoiceTyper.Services;
 
 public class AudioRecorderService : IDisposable
 {
+    private const int BytesPerSecond = 24000 * 2;
+
     private WaveInEvent? _waveIn;
     private long _recordedBytes;
     private bool _isRecording;
@@ -26,6 +28,8 @@ public class AudioRecorderService : IDisposable
         }
     }
     public event Action<byte[]>? AudioChunkAvailable;
+
+    public double LastRecordingDurationSeconds { get; private set; }
 
     public static List<string> GetMicrophoneDevices()
     {
@@ -61,6 +65,8 @@ public class AudioRecorderService : IDisposable
                 _waveIn?.StopRecording();
                 _isRecording = false;
             }
+
+            LastRecordingDurationSeconds = _recordedBytes / (double)BytesPerSecond;
 
             // ~100ms of audio at 24kHz mono PCM16 is 4,800 bytes.
             var hasAudio = _recordedBytes >= 4800;

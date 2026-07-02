@@ -31,7 +31,7 @@ public class WordUsageService
         }
     }
 
-    public WordUsageSnapshot TrackTranscript(string transcript)
+    public WordUsageSnapshot TrackTranscript(string transcript, double recordingDurationSeconds = 0)
     {
         var words = CountWords(transcript);
         var finalText = transcript?.Trim() ?? string.Empty;
@@ -46,6 +46,12 @@ public class WordUsageService
                 var key = today.ToString("yyyy-MM-dd");
                 store.DailyWordCounts.TryGetValue(key, out var current);
                 store.DailyWordCounts[key] = current + words;
+
+                if (recordingDurationSeconds > 0)
+                {
+                    store.TotalRecordingSeconds += recordingDurationSeconds;
+                    store.TotalWordsForWpm += words;
+                }
 
                 if (store.FirstUsageDate is null || today < store.FirstUsageDate.Value)
                     store.FirstUsageDate = today;
@@ -150,14 +156,13 @@ public class WordUsageService
                 System.Globalization.DateTimeStyles.None,
                 out var date) && date >= oneYearCutoff && date <= today)
             .Sum(kvp => kvp.Value);
-        var totalWords = store.DailyWordCounts.Sum(kvp => kvp.Value);
 
-        var averagePerDay = 0;
-        if (totalWords > 0)
+        var wordsPerMinute = 0;
+        if (store.TotalWordsForWpm > 0 && store.TotalRecordingSeconds > 0)
         {
-            var firstDay = store.FirstUsageDate ?? today;
-            var activeDays = Math.Max(1, (today - firstDay).Days + 1);
-            averagePerDay = (int)Math.Round((double)totalWords / activeDays, MidpointRounding.AwayFromZero);
+            wordsPerMinute = (int)Math.Round(
+                store.TotalWordsForWpm / (store.TotalRecordingSeconds / 60.0),
+                MidpointRounding.AwayFromZero);
         }
 
         return new WordUsageSnapshot
@@ -165,7 +170,7 @@ public class WordUsageService
             TodayWords = todayWords,
             CurrentMonthWords = monthWords,
             OneYearWords = oneYearWords,
-            AverageWordsPerDay = averagePerDay,
+            WordsPerMinute = wordsPerMinute,
             PromptHistory = store.PromptHistory
                 .Where(entry => !string.IsNullOrWhiteSpace(entry.Prompt))
                 .OrderByDescending(entry => entry.TimestampUtc)
@@ -187,7 +192,12 @@ public class WordUsageService
                 var json = File.ReadAllText(UsagePath);
                 var store = JsonSerializer.Deserialize<WordUsageStore>(json, JsonOptions);
                 if (store is not null)
+                {
+                    if (store.TotalWordsForWpm == 0 && store.TotalRecordingSeconds > 0)
+                        store.TotalRecordingSeconds = 0;
+
                     return store;
+                }
             }
         }
         catch
@@ -208,6 +218,8 @@ public class WordUsageService
     private sealed class WordUsageStore
     {
         public DateTime? FirstUsageDate { get; set; }
+        public double TotalRecordingSeconds { get; set; }
+        public int TotalWordsForWpm { get; set; }
         public Dictionary<string, int> DailyWordCounts { get; set; } = new();
         public List<PromptHistoryRecord> PromptHistory { get; set; } = new();
     }

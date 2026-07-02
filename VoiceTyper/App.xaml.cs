@@ -314,7 +314,9 @@ public partial class App : Application
                 Console.WriteLine($"[VoiceTyper] Custom-instruction rewrite complete: \"{transcript}\"");
             }
 
-            var usageSnapshot = _wordUsageService.TrackTranscript(transcript);
+            var usageSnapshot = _wordUsageService.TrackTranscript(
+                transcript,
+                _audioRecorder.LastRecordingDurationSeconds);
             Dispatcher.Invoke(() => _settingsWindow.UpdateWordUsage(usageSnapshot));
 
             if (_settings.AutoPaste)
