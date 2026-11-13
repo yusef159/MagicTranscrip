@@ -16,6 +16,7 @@ public class OpenAiTranscriptionService
     private readonly object _pendingAudioLock = new();
     private readonly Queue<byte[]> _pendingAudioChunks = new();
     private int _pendingAudioBytes;
+    private bool _sessionReady;
     private const int MaxPendingAudioBytes = 24_000 * 2 * 10; // 10s @ 24kHz mono PCM16
     private Channel<string> _outboundEvents = Channel.CreateUnbounded<string>();
     private readonly StringBuilder _transcriptBuilder = new();
@@ -51,13 +52,15 @@ public class OpenAiTranscriptionService
 
     public Task AppendAudioChunkAsync(byte[] pcmChunk)
     {
-        if (_socket == null || _socket.State != WebSocketState.Open)
+        lock (_pendingAudioLock)
         {
-            BufferPendingAudioChunk(pcmChunk);
-            return Task.CompletedTask;
+            // A socket can be open before session configuration and the buffered
+            // first words have been sent. Keep newer chunks behind those words.
+            if (!_sessionReady || _socket?.State != WebSocketState.Open)
+                BufferPendingAudioChunk(pcmChunk);
+            else
+                EnqueueAudioChunk(pcmChunk);
         }
-
-        EnqueueAudioChunk(pcmChunk);
         return Task.CompletedTask;
     }
 
@@ -186,20 +189,13 @@ public class OpenAiTranscriptionService
 
     private void FlushPendingAudioChunksToOutbound()
     {
-        List<byte[]> buffered;
         lock (_pendingAudioLock)
         {
-            if (_pendingAudioChunks.Count == 0)
-                return;
-
-            buffered = new List<byte[]>(_pendingAudioChunks.Count);
             while (_pendingAudioChunks.Count > 0)
-                buffered.Add(_pendingAudioChunks.Dequeue());
+                EnqueueAudioChunk(_pendingAudioChunks.Dequeue());
             _pendingAudioBytes = 0;
+            _sessionReady = true;
         }
-
-        foreach (var chunk in buffered)
-            EnqueueAudioChunk(chunk);
     }
 
     private async Task ReceiverLoopAsync(CancellationToken ct)
@@ -269,6 +265,7 @@ public class OpenAiTranscriptionService
 
     private async Task CloseSessionAsync()
     {
+        lock (_pendingAudioLock) _sessionReady = false;
         try
         {
             _outboundEvents.Writer.TryComplete();

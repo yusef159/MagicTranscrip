@@ -2,8 +2,6 @@ using System.Net.Http;
 using System.IO;
 using System.Windows;
 using System.Windows.Forms;
-using System.Media;
-using NAudio.Wave;
 using VoiceTyper.Models;
 using VoiceTyper.Services;
 using Application = System.Windows.Application;
@@ -17,15 +15,7 @@ public partial class App : Application
     private const double SettingsWindowMinWidth = 980;
     private const double SettingsWindowMinHeight = 700;
 
-    private static readonly object _soundLock = new();
-    private static IWavePlayer? _activeSoundOutput;
-    private static AudioFileReader? _activeSoundReader;
-    private static bool _transformSoundUnavailable;
-    private static bool _defaultSoundUnavailable;
-    private static readonly string _soundsDirectory =
-        Path.Combine(AppContext.BaseDirectory, "Assets", "Sounds");
-    private static readonly string _transformSoundPath = Path.Combine(_soundsDirectory, "transform.mp3");
-    private static readonly string _defaultSoundPath = Path.Combine(_soundsDirectory, "ping.mp3");
+    private FeedbackSoundService _feedbackSounds = null!;
 
     private SettingsService _settingsService = null!;
     private AppSettings _settings = null!;
@@ -46,6 +36,9 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        _feedbackSounds = new FeedbackSoundService(
+            Path.Combine(AppContext.BaseDirectory, "Assets", "Sounds"));
 
         _settingsService = new SettingsService();
         _settings = _settingsService.Load();
@@ -80,10 +73,10 @@ public partial class App : Application
         _hotkeyService.CustomRecordingStopped += OnCustomRecordingStopped;
         _hotkeyService.TransformTriggered += OnTransformTriggered;
 
-        // Prewarm local resources at startup to reduce first hotkey latency.
+        // Prepare a stopped stream; capture starts only on the recording hotkey.
         try
         {
-            _audioRecorder.Warmup();
+            _audioRecorder.SetCaptureEnabled(_settings.DictationEnabled);
         }
         catch (Exception ex)
         {
@@ -100,84 +93,6 @@ public partial class App : Application
         {
             // Warm a realtime session in the background so hotkey start is instant.
             _ = EnsureRealtimeSessionStartedAsync();
-        }
-    }
-
-    private static void PlayStartBeep()
-    {
-        PlayDefaultSound();
-    }
-
-    private static void PlayStopBeep()
-    {
-        PlayDefaultSound();
-    }
-
-    private static void PlayTransformBeep()
-    {
-        PlayConfiguredSound(_transformSoundPath, ref _transformSoundUnavailable);
-    }
-
-    private static void PlayDefaultSound()
-    {
-        PlayConfiguredSound(_defaultSoundPath, ref _defaultSoundUnavailable);
-    }
-
-    private static void PlayConfiguredSound(string path, ref bool unavailableFlag)
-    {
-        try
-        {
-            lock (_soundLock)
-            {
-                if (unavailableFlag)
-                {
-                    SystemSounds.Beep.Play();
-                    return;
-                }
-
-                if (!File.Exists(path))
-                {
-                    unavailableFlag = true;
-                    SystemSounds.Beep.Play();
-                    return;
-                }
-
-                _activeSoundOutput?.Stop();
-                _activeSoundOutput?.Dispose();
-                _activeSoundOutput = null;
-                _activeSoundReader?.Dispose();
-                _activeSoundReader = null;
-
-                var output = new WaveOutEvent();
-                var reader = new AudioFileReader(path);
-                output.Init(reader);
-                output.PlaybackStopped += (_, _) =>
-                {
-                    lock (_soundLock)
-                    {
-                        if (ReferenceEquals(_activeSoundOutput, output))
-                        {
-                            _activeSoundOutput.Dispose();
-                            _activeSoundOutput = null;
-                        }
-
-                        if (ReferenceEquals(_activeSoundReader, reader))
-                        {
-                            _activeSoundReader.Dispose();
-                            _activeSoundReader = null;
-                        }
-                    }
-                };
-
-                _activeSoundOutput = output;
-                _activeSoundReader = reader;
-                output.Play();
-            }
-        }
-        catch
-        {
-            unavailableFlag = true;
-            SystemSounds.Beep.Play();
         }
     }
 
@@ -207,13 +122,13 @@ public partial class App : Application
         try
         {
             _audioRecorder.StartRecording();
-            PlayStartBeep();
             Console.WriteLine("[VoiceTyper] Recording started");
             Dispatcher.BeginInvoke(() =>
             {
                 _trayIcon.SetRecording(true);
                 _trayIcon.SetStatus("VoiceTyper - Recording...");
             });
+            _feedbackSounds.PlayRecording();
 
             // Ensure session exists, but do not block recording start UX.
             _ = EnsureRealtimeSessionStartedAsync();
@@ -248,11 +163,10 @@ public partial class App : Application
         _processing = true;
         _currentTranscriptMode = mode;
 
-        PlayStopBeep();
-
         try
         {
             var hasAudio = _audioRecorder.StopRecording();
+            _feedbackSounds.PlayRecording();
             Console.WriteLine($"[VoiceTyper] Recording stopped. Has audio: {hasAudio}");
             Dispatcher.Invoke(() =>
             {
@@ -359,6 +273,16 @@ public partial class App : Application
 
     private void OnDictationToggled(bool enabled)
     {
+        try
+        {
+            _audioRecorder.SetCaptureEnabled(enabled);
+        }
+        catch (Exception ex)
+        {
+            _trayIcon.SetDictationEnabled(_settings.DictationEnabled);
+            _trayIcon.ShowNotification("VoiceTyper", $"Microphone error: {ex.Message}", ToolTipIcon.Error);
+            return;
+        }
         _settings.DictationEnabled = enabled;
         _hotkeyService.Enabled = enabled;
         _settingsService.Save(_settings);
@@ -374,10 +298,21 @@ public partial class App : Application
             settings.ProfessionalHotkeyKey);
         _hotkeyService.UpdateCustomHotkeys(settings.CustomHotkeys);
         _hotkeyService.UpdateTransforms(settings.Transforms);
-        _hotkeyService.Enabled = settings.DictationEnabled;
-        _audioRecorder.DeviceNumber = settings.MicrophoneDeviceIndex;
+        _hotkeyService.Enabled = false;
+        try
+        {
+            if (!settings.DictationEnabled)
+                _audioRecorder.SetCaptureEnabled(false);
+            _audioRecorder.DeviceNumber = settings.MicrophoneDeviceIndex;
+            _audioRecorder.SetCaptureEnabled(settings.DictationEnabled);
+            _hotkeyService.Enabled = settings.DictationEnabled;
+        }
+        catch (Exception ex)
+        {
+            _trayIcon.ShowNotification("VoiceTyper", $"Microphone error: {ex.Message}", ToolTipIcon.Error);
+        }
         _transcriptionService.LanguageHint = settings.LanguageHint;
-        _trayIcon.SetDictationEnabled(settings.DictationEnabled);
+        _trayIcon.SetDictationEnabled(_hotkeyService.Enabled);
     }
 
     private async void OnTransformTriggered(TransformHotkeyBinding transform)
@@ -392,7 +327,7 @@ public partial class App : Application
         _processing = true;
         try
         {
-            PlayTransformBeep();
+            _feedbackSounds.PlayTransform();
             Dispatcher.Invoke(() => _trayIcon.SetStatus("VoiceTyper - Reading selection..."));
             var selectedText = await _textInsertion.GetSelectedTextAsync();
             if (string.IsNullOrWhiteSpace(selectedText))
@@ -527,6 +462,7 @@ public partial class App : Application
     {
         _hotkeyService.Dispose();
         _audioRecorder.Dispose();
+        _feedbackSounds.Dispose();
         _trayIcon.Dispose();
         Shutdown();
     }
