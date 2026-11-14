@@ -32,6 +32,7 @@ public partial class App : Application
     private volatile bool _exiting;
     private TrayIconService _trayIcon = null!;
     private MainWindow _settingsWindow = null!;
+    private QuestionAnswerWindow _questionWindow = null!;
     private volatile bool _processing;
     private volatile bool _recordingActive;
     private TranscriptMode _currentTranscriptMode = TranscriptMode.Normal;
@@ -64,6 +65,10 @@ public partial class App : Application
 
         _settingsWindow = new MainWindow(_settingsService, _wordUsageService, _settings);
         _settingsWindow.SettingsSaved += OnSettingsSaved;
+        _questionWindow = new QuestionAnswerWindow();
+        _questionWindow.SetMuted(_settings.MuteSpokenAnswers);
+        _questionWindow.MuteChanged += OnAnswerMuteChanged;
+        _questionWindow.Dismissed += CancelSpokenAnswer;
 
         _hotkeyService = new HotkeyService();
         _hotkeyService.UpdateHotkeys(
@@ -139,6 +144,10 @@ public partial class App : Application
                 _trayIcon.SetRecording(true);
                 _trayIcon.SetStatus(mode == TranscriptMode.Question
                     ? "VoiceTyper - Listening to your question..." : "VoiceTyper - Recording...");
+                if (mode == TranscriptMode.Question)
+                    _questionWindow.ShowListening();
+                else
+                    _questionWindow.Hide();
             });
             _feedbackSounds.PlayRecording();
 
@@ -149,7 +158,11 @@ public partial class App : Application
         {
             Console.WriteLine($"[VoiceTyper] Recording start error: {ex}");
             Dispatcher.Invoke(() =>
-                _trayIcon.ShowNotification("VoiceTyper", $"Recording error: {ex.Message}", ToolTipIcon.Error));
+            {
+                _trayIcon.ShowNotification("VoiceTyper", $"Recording error: {ex.Message}", ToolTipIcon.Error);
+                if (mode == TranscriptMode.Question)
+                    _questionWindow.ShowError($"Recording error: {ex.Message}");
+            });
         }
     }
 
@@ -184,6 +197,8 @@ public partial class App : Application
             {
                 _trayIcon.SetRecording(false);
                 _trayIcon.SetStatus("VoiceTyper - Transcribing...");
+                if (mode == TranscriptMode.Question)
+                    _questionWindow.ShowTranscribing();
             });
 
             if (!hasAudio)
@@ -192,7 +207,11 @@ public partial class App : Application
                 await EnsureRealtimeSessionStartedAsync();
                 await _transcriptionService.AbortSessionAsync();
                 Dispatcher.Invoke(() =>
-                    _trayIcon.ShowNotification("VoiceTyper", "Recording was empty.", ToolTipIcon.Warning));
+                {
+                    _trayIcon.ShowNotification("VoiceTyper", "Recording was empty.", ToolTipIcon.Warning);
+                    if (mode == TranscriptMode.Question)
+                        _questionWindow.ShowError("No audio recorded. Hold the question hotkey and try again.");
+                });
                 return;
             }
 
@@ -205,7 +224,11 @@ public partial class App : Application
             {
                 Console.WriteLine("[VoiceTyper] Transcript was empty");
                 Dispatcher.Invoke(() =>
-                    _trayIcon.ShowNotification("VoiceTyper", "Transcription returned empty text.", ToolTipIcon.Warning));
+                {
+                    _trayIcon.ShowNotification("VoiceTyper", "Transcription returned empty text.", ToolTipIcon.Warning);
+                    if (mode == TranscriptMode.Question)
+                        _questionWindow.ShowError("No question detected. Please try again.");
+                });
                 return;
             }
 
@@ -213,7 +236,11 @@ public partial class App : Application
             {
                 // Questions bypass snippets, rewriting, clipboard insertion, and
                 // dictation word counts. The answer has its own cancellable task.
-                StartSpokenAnswer(transcript);
+                Dispatcher.Invoke(() =>
+                {
+                    if (_questionWindow.IsVisible)
+                        StartSpokenAnswer(transcript);
+                });
                 return;
             }
 
@@ -276,6 +303,8 @@ public partial class App : Application
                     ? $"Network error: {ex.Message}"
                     : $"Error: {ex.Message}";
                 _trayIcon.ShowNotification("VoiceTyper", message, ToolTipIcon.Error);
+                if (mode == TranscriptMode.Question)
+                    _questionWindow.ShowError(message);
                 _trayIcon.SetStatus("VoiceTyper - Ready");
             });
         }
@@ -322,40 +351,73 @@ public partial class App : Application
         }
     }
 
-    private void StartSpokenAnswer(string question)
+    private void OnAnswerMuteChanged(bool muted)
+    {
+        _settings.MuteSpokenAnswers = muted;
+        // Keep an in-flight text answer running. Only speech is interrupted.
+        if (!string.IsNullOrEmpty(_questionWindow.Answer))
+        {
+            if (muted)
+                CancelSpokenAnswer();
+            else
+                StartSpokenAnswer("", _questionWindow.Answer);
+        }
+        try
+        {
+            _settingsService.Save(_settings);
+        }
+        catch (Exception ex)
+        {
+            _trayIcon.ShowNotification("VoiceTyper", $"Couldn't save sound preference: {ex.Message}", ToolTipIcon.Warning);
+        }
+    }
+
+    private void StartSpokenAnswer(string question, string? existingAnswer = null)
     {
         CancelSpokenAnswer();
         var cancellation = new CancellationTokenSource();
         lock (_answerSync) _answerCancellation = cancellation;
-        _ = RunSpokenAnswerAsync(question, cancellation);
+        _ = RunSpokenAnswerAsync(question, cancellation, existingAnswer);
     }
 
-    private void SetAnswerStatus(CancellationTokenSource cancellation, string status)
+    private async Task SetAnswerStatusAsync(CancellationTokenSource cancellation, string status, Action? updateWindow = null)
     {
         if (_exiting)
             return;
-        Dispatcher.BeginInvoke(() =>
+        await Dispatcher.InvokeAsync(() =>
         {
             lock (_answerSync)
             {
                 if (!_exiting && ReferenceEquals(_answerCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                {
                     _trayIcon.SetStatus(status);
+                    updateWindow?.Invoke();
+                }
             }
         });
     }
 
-    private async Task RunSpokenAnswerAsync(string question, CancellationTokenSource cancellation)
+    private async Task RunSpokenAnswerAsync(string question, CancellationTokenSource cancellation, string? existingAnswer = null)
     {
         var token = cancellation.Token;
         try
         {
-            SetAnswerStatus(cancellation, "VoiceTyper - Thinking of a short answer...");
-            var answer = await _questionAnswerService.AnswerAsync(question, token);
+            var answer = existingAnswer;
+            if (answer is null)
+            {
+                await SetAnswerStatusAsync(cancellation, "VoiceTyper - Thinking of a short answer...",
+                    () => _questionWindow.ShowThinking(question));
+                answer = await _questionAnswerService.AnswerAsync(question, token);
+            }
             token.ThrowIfCancellationRequested();
-            SetAnswerStatus(cancellation, "VoiceTyper - Preparing spoken answer...");
+            await SetAnswerStatusAsync(cancellation, "VoiceTyper - Preparing spoken answer...",
+                () => _questionWindow.ShowAnswer(answer));
+            token.ThrowIfCancellationRequested();
+            if (_settings.MuteSpokenAnswers)
+                return;
             var audio = await _questionAnswerService.CreateSpeechAsync(answer, token);
             token.ThrowIfCancellationRequested();
-            SetAnswerStatus(cancellation, "VoiceTyper - Speaking answer (AI voice)...");
+            await SetAnswerStatusAsync(cancellation, "VoiceTyper - Speaking answer (AI voice)...");
             await _answerPlayback.PlayAsync(audio, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -368,7 +430,10 @@ public partial class App : Application
                     lock (_answerSync)
                     {
                         if (ReferenceEquals(_answerCancellation, cancellation) && !token.IsCancellationRequested)
+                        {
                             _trayIcon.ShowNotification("VoiceTyper", $"Spoken answer error: {ex.Message}", ToolTipIcon.Error);
+                            _questionWindow.ShowError(ex.Message);
+                        }
                     }
                 });
             }
@@ -398,7 +463,10 @@ public partial class App : Application
     private void OnDictationToggled(bool enabled)
     {
         if (!enabled)
+        {
             CancelSpokenAnswer();
+            _questionWindow.Hide();
+        }
         try
         {
             _audioRecorder.SetCaptureEnabled(enabled);
@@ -454,6 +522,7 @@ public partial class App : Application
 
         _processing = true;
         CancelSpokenAnswer();
+        Dispatcher.Invoke(() => _questionWindow.Hide());
         try
         {
             _feedbackSounds.PlayTransform();

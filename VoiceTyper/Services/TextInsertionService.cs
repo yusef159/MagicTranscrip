@@ -5,12 +5,9 @@ namespace VoiceTyper.Services;
 
 public class TextInsertionService
 {
-    private const byte VK_CONTROL = 0x11;
-    private const byte VK_ALT = 0x12;
-    private const byte VK_SHIFT = 0x10;
     private const byte VK_V = 0x56;
     private const byte VK_C = 0x43;
-    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private readonly KeyboardInputService _keyboard = new();
 
     public async Task InsertTextAsync(string text)
     {
@@ -42,21 +39,15 @@ public class TextInsertionService
         GetWindowText(hwnd, sb, sb.Capacity);
         Console.WriteLine($"[VoiceTyper] Foreground window: \"{sb}\" (hwnd=0x{hwnd:X})");
 
-        // Release any modifier keys that may still be physically held
-        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_ALT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        await Task.Delay(30);
-
-        // Simulate Ctrl+V
-        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-        keybd_event(VK_V, 0, 0, UIntPtr.Zero);
-        keybd_event(VK_V, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-
-        Console.WriteLine("[VoiceTyper] keybd_event Ctrl+V sent");
-
-        _ = RestoreClipboardAsync(dispatcher, hadPreviousClipboardData, previousClipboardData, text);
+        try
+        {
+            await _keyboard.SendControlShortcutAsync(VK_V);
+            Console.WriteLine("[VoiceTyper] Ctrl+V sent");
+        }
+        finally
+        {
+            _ = RestoreClipboardAsync(dispatcher, hadPreviousClipboardData, previousClipboardData, text);
+        }
     }
 
     public async Task<string> GetSelectedTextAsync()
@@ -81,20 +72,17 @@ public class TextInsertionService
         await TryClearClipboardAsync(dispatcher);
         await Task.Delay(45);
 
-        // Release any held modifiers before synthesizing Ctrl+C.
-        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_ALT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        await Task.Delay(18);
-
-        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-        keybd_event(VK_C, 0, 0, UIntPtr.Zero);
-        keybd_event(VK_C, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-
-        var selectedText = await TryReadClipboardTextAsync(dispatcher);
-        _ = RestoreClipboardAfterCopyAsync(dispatcher, hadPreviousClipboardData, previousClipboardData, selectedText);
-        return selectedText;
+        var selectedText = string.Empty;
+        try
+        {
+            await _keyboard.SendControlShortcutAsync(VK_C);
+            selectedText = await TryReadClipboardTextAsync(dispatcher);
+            return selectedText;
+        }
+        finally
+        {
+            _ = RestoreClipboardAfterCopyAsync(dispatcher, hadPreviousClipboardData, previousClipboardData, selectedText);
+        }
     }
 
     private static async Task<bool> TrySetClipboardTextAsync(System.Windows.Threading.Dispatcher dispatcher, string text)
@@ -239,9 +227,6 @@ public class TextInsertionService
             }
         });
     }
-
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();

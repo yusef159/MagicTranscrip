@@ -1,0 +1,83 @@
+<Window x:Class="VoiceTyper.QuestionAnswerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VoiceTyper answer" Width="620" Height="250"
+        WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True"
+        Background="Transparent" Foreground="#ECECEC" FontFamily="Segoe UI"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        WindowStartupLocation="Manual" PreviewKeyDown="Window_PreviewKeyDown">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Foreground" Value="#F5F5F5"/>
+            <Setter Property="Background" Value="#626260"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="Padding" Value="16,8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="12"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#80807C"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#80807C"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Border Background="#080808" BorderBrush="#424242" BorderThickness="1" CornerRadius="30" Padding="26,18">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Grid Margin="0,0,0,18">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Image Source="pack://application:,,,/VoiceTyper;component/Resources/mic.ico"
+                       Width="28" Height="28" VerticalAlignment="Center" Stretch="Uniform"
+                       AutomationProperties.Name="VoiceTyper logo"/>
+                <TextBlock x:Name="StatusText" Grid.Column="1" Foreground="#A0A09E" FontSize="14"
+                           Text="Listening to your question..." Margin="18,0,12,0" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+                <Button Grid.Column="2" Content="&#x2715;" Width="36" Height="36" Padding="0" Background="#242424"
+                        Click="Close_Click" ToolTip="Close answer" AutomationProperties.Name="Close answer"/>
+            </Grid>
+            <TextBox x:Name="AnswerText" Grid.Row="1" Margin="0,0,0,16"
+                     Text="Ask a question, then release the hotkey."
+                     IsReadOnly="True" IsUndoEnabled="False" IsInactiveSelectionHighlightEnabled="True"
+                     Foreground="#D4D4D2" Background="Transparent" BorderThickness="0" Padding="0"
+                     FontSize="20" TextWrapping="Wrap" Cursor="IBeam" FocusVisualStyle="{x:Null}"
+                     SelectionBrush="#467BC0" SelectionOpacity="0.65"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Answer text" AutomationProperties.LiveSetting="Polite">
+                <TextBox.Template>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost"/>
+                    </ControlTemplate>
+                </TextBox.Template>
+            </TextBox>
+            <Grid Grid.Row="2">
+                <Button x:Name="MuteButton" Content="Sound on" HorizontalAlignment="Left" Background="#242424"
+                        Click="Mute_Click" ToolTip="Mute spoken answers" AutomationProperties.Name="Mute spoken answers"/>
+                <Button x:Name="CopyButton" Content="Copy" HorizontalAlignment="Right"
+                        MinWidth="90" IsEnabled="False" Click="Copy_Click" AutomationProperties.Name="Copy answer"/>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

@@ -40,14 +40,12 @@ public class HotkeyService : IDisposable
 
     private IntPtr _hookId = IntPtr.Zero;
     private readonly LowLevelKeyboardProc _hookProc;
+    private readonly Action<ModifierKeys> _maskMenu;
     private bool _isRecording;
     private TranscriptMode _activeMode = TranscriptMode.Normal;
     private Key _activeTriggerKey = Key.None;
-    private ModifierKeys _activeTriggerModifiers = ModifierKeys.None;
-    private readonly HashSet<Key> _activePhysicalModifierKeys = new();
     private CustomHotkeyBinding? _activeCustomHotkey;
-    private readonly HashSet<Key> _pendingModifierKeyUpsToSuppress = new();
-    private readonly HashSet<Key> _pressedTransformKeys = new();
+    private readonly HashSet<Key> _suppressedTriggerKeys = new();
     private List<CustomHotkeyBinding> _customHotkeys = new();
     private List<TransformHotkeyBinding> _transforms = new();
     private readonly BlockingCollection<Action> _callbackQueue = new();
@@ -67,10 +65,14 @@ public class HotkeyService : IDisposable
     public event Action<CustomHotkeyBinding>? CustomRecordingStopped;
     public event Action<TransformHotkeyBinding>? TransformTriggered;
 
-    public HotkeyService()
+    public HotkeyService() : this(installHook: true) { }
+
+    internal HotkeyService(bool installHook, Action<ModifierKeys>? maskMenu = null)
     {
         _hookProc = HookCallback;
-        _hookId = SetHook(_hookProc);
+        _maskMenu = maskMenu ?? (installHook ? KeyboardInputService.MaskMenuActivation : _ => { });
+        if (installHook)
+            _hookId = SetHook(_hookProc);
         _callbackThread = new Thread(ProcessCallbacks)
         {
             IsBackground = true,
@@ -78,7 +80,8 @@ public class HotkeyService : IDisposable
             Priority = ThreadPriority.AboveNormal
         };
         _callbackThread.Start();
-        Console.WriteLine($"[HotkeyService] Hook installed: 0x{_hookId:X}");
+        if (installHook)
+            Console.WriteLine($"[HotkeyService] Hook installed: 0x{_hookId:X}");
     }
 
     public void UpdateHotkeys(string modifiers, string key, string professionalModifiers, string professionalKey)
@@ -148,7 +151,7 @@ public class HotkeyService : IDisposable
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && Enabled)
+        if (nCode >= 0)
         {
             int msg = wParam.ToInt32();
             var keyboardData = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
@@ -157,123 +160,125 @@ public class HotkeyService : IDisposable
             bool isKeyUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             bool isInjected = (keyboardData.flags & LLKHF_INJECTED) != 0;
 
-            if (isKeyDown && !_isRecording && TryResolveTrigger(key, out var mode, out var customHotkey, out var modifiers))
-            {
-                _isRecording = true;
-                _activeMode = mode;
-                _activeTriggerKey = key;
-                _activeTriggerModifiers = modifiers;
-                CaptureActivePhysicalModifierKeys(modifiers);
-                _activeCustomHotkey = customHotkey;
-                Console.WriteLine($"[HotkeyService] >>> Recording STARTED ({mode})");
-                if (customHotkey is not null)
-                    EnqueueCallback(() => CustomRecordingStarted?.Invoke(customHotkey));
-                else
-                    EnqueueCallback(() => RecordingStarted?.Invoke(mode));
+            // Only query modifiers for a new trigger. A low-level hook runs before
+            // Windows updates the asynchronous state of the current key event.
+            var pressedModifiers = isKeyDown && !isInjected && Enabled && !_isRecording &&
+                !IsModifierKey(key) && !_suppressedTriggerKeys.Contains(key)
+                ? GetPressedModifiers() : ModifierKeys.None;
+            if (ProcessKeyEvent(key, isKeyDown, isKeyUp, isInjected, pressedModifiers))
                 return (IntPtr)1;
-            }
-
-            if (isKeyDown && !_isRecording && TryResolveTransformTrigger(key, out var transform))
-            {
-                if (_pressedTransformKeys.Add(key))
-                    EnqueueCallback(() => TransformTriggered?.Invoke(transform));
-                return (IntPtr)1;
-            }
-
-            if (isKeyDown && _isRecording && (key == _activeTriggerKey || IsModifierKey(key)))
-            {
-                if (IsModifierKey(key))
-                    _activePhysicalModifierKeys.Add(key);
-                return (IntPtr)1;
-            }
-
-            // STOP: any key released while recording (trigger key OR any modifier)
-            if (isKeyUp && _isRecording)
-            {
-                if (key == _activeTriggerKey || IsModifierKey(key))
-                {
-                    _isRecording = false;
-                    var activeMode = _activeMode;
-                    _activeMode = TranscriptMode.Normal;
-                    var activeTriggerKey = _activeTriggerKey;
-                    _activeTriggerKey = Key.None;
-                    var activeTriggerModifiers = _activeTriggerModifiers;
-                    _activeTriggerModifiers = ModifierKeys.None;
-                    var activePhysicalModifierKeys = _activePhysicalModifierKeys.ToArray();
-                    _activePhysicalModifierKeys.Clear();
-                    var activeCustomHotkey = _activeCustomHotkey;
-                    _activeCustomHotkey = null;
-                    QueueModifierKeyUpSuppression(activePhysicalModifierKeys, activeTriggerModifiers, key);
-                    Console.WriteLine($"[HotkeyService] <<< Recording STOPPED (released: {key}, mode: {activeMode})");
-                    if (activeCustomHotkey is not null)
-                        EnqueueCallback(() => CustomRecordingStopped?.Invoke(activeCustomHotkey));
-                    else
-                        EnqueueCallback(() => RecordingStopped?.Invoke(activeMode));
-                    if (key == activeTriggerKey || IsModifierKey(key))
-                        return (IntPtr)1;
-                }
-            }
-
-            if (isKeyUp && !isInjected && _pendingModifierKeyUpsToSuppress.Remove(key))
-            {
-                return (IntPtr)1;
-            }
-
-            if (isKeyUp)
-                _pressedTransformKeys.Remove(key);
         }
 
         return CallNextHookEx(_hookId, nCode, wParam, lParam);
     }
 
-    private bool TryResolveTrigger(Key key, out TranscriptMode mode, out CustomHotkeyBinding? customHotkey, out ModifierKeys modifiers)
+    // Returns true only for trigger events whose corresponding press/release
+    // belongs to us. Modifier presses and releases must both reach Windows.
+    internal bool ProcessKeyEvent(Key key, bool isKeyDown, bool isKeyUp,
+        bool isInjected, ModifierKeys pressedModifiers)
     {
-        if (key == TriggerKey && AreModifiersPressed(Modifiers))
+        // Clipboard shortcuts and other injected input must not start/stop recording
+        // or consume the pending release of a physically held trigger.
+        if (isInjected)
+            return false;
+
+        if (isKeyUp)
+        {
+            var suppressed = _suppressedTriggerKeys.Remove(key);
+            if (_isRecording && (key == _activeTriggerKey || IsModifierKey(key)))
+            {
+                _isRecording = false;
+                var activeMode = _activeMode;
+                _activeMode = TranscriptMode.Normal;
+                _activeTriggerKey = Key.None;
+                var activeCustomHotkey = _activeCustomHotkey;
+                _activeCustomHotkey = null;
+                if (activeCustomHotkey is not null)
+                    EnqueueCallback(() => CustomRecordingStopped?.Invoke(activeCustomHotkey));
+                else
+                    EnqueueCallback(() => RecordingStopped?.Invoke(activeMode));
+            }
+            // Drain consumed trigger releases even if hotkeys were disabled mid-press.
+            return suppressed;
+        }
+
+        // A modifier released first stops recording, but its trigger may still be
+        // held. Consume repeats until that trigger's release instead of restarting.
+        if (isKeyDown && _suppressedTriggerKeys.Contains(key))
+            return true;
+
+        if (!Enabled || !isKeyDown || IsModifierKey(key) || _isRecording)
+            return false;
+
+        if (TryResolveTrigger(key, pressedModifiers, out var mode, out var customHotkey))
+        {
+            _isRecording = true;
+            _activeMode = mode;
+            _activeTriggerKey = key;
+            _activeCustomHotkey = customHotkey;
+            _suppressedTriggerKeys.Add(key);
+            _maskMenu(pressedModifiers);
+            if (customHotkey is not null)
+                EnqueueCallback(() => CustomRecordingStarted?.Invoke(customHotkey));
+            else
+                EnqueueCallback(() => RecordingStarted?.Invoke(mode));
+            return true;
+        }
+
+        if (TryResolveTransformTrigger(key, pressedModifiers, out var transform))
+        {
+            _suppressedTriggerKeys.Add(key);
+            _maskMenu(pressedModifiers);
+            EnqueueCallback(() => TransformTriggered?.Invoke(transform));
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryResolveTrigger(Key key, ModifierKeys pressedModifiers, out TranscriptMode mode, out CustomHotkeyBinding? customHotkey)
+    {
+        if (key == TriggerKey && AreModifiersPressed(Modifiers, pressedModifiers))
         {
             mode = TranscriptMode.Normal;
             customHotkey = null;
-            modifiers = Modifiers;
             return true;
         }
 
-        if (key == ProfessionalTriggerKey && AreModifiersPressed(ProfessionalModifiers))
+        if (key == ProfessionalTriggerKey && AreModifiersPressed(ProfessionalModifiers, pressedModifiers))
         {
             mode = TranscriptMode.Professional;
             customHotkey = null;
-            modifiers = ProfessionalModifiers;
             return true;
         }
 
-        if (key == QuestionTriggerKey && QuestionTriggerKey != Key.None && AreModifiersPressed(QuestionModifiers))
+        if (key == QuestionTriggerKey && QuestionTriggerKey != Key.None && AreModifiersPressed(QuestionModifiers, pressedModifiers))
         {
             mode = TranscriptMode.Question;
             customHotkey = null;
-            modifiers = QuestionModifiers;
             return true;
         }
 
         foreach (var binding in _customHotkeys)
         {
-            if (key == binding.TriggerKey && AreModifiersPressed(binding.Modifiers))
+            if (key == binding.TriggerKey && AreModifiersPressed(binding.Modifiers, pressedModifiers))
             {
                 mode = TranscriptMode.Normal;
                 customHotkey = binding;
-                modifiers = binding.Modifiers;
                 return true;
             }
         }
 
         mode = TranscriptMode.Normal;
         customHotkey = null;
-        modifiers = ModifierKeys.None;
         return false;
     }
 
-    private bool TryResolveTransformTrigger(Key key, out TransformHotkeyBinding transform)
+    private bool TryResolveTransformTrigger(Key key, ModifierKeys pressedModifiers, out TransformHotkeyBinding transform)
     {
         foreach (var binding in _transforms)
         {
-            if (key == binding.TriggerKey && AreModifiersPressed(binding.Modifiers))
+            if (key == binding.TriggerKey && AreModifiersPressed(binding.Modifiers, pressedModifiers))
             {
                 transform = binding;
                 return true;
@@ -284,25 +289,17 @@ public class HotkeyService : IDisposable
         return false;
     }
 
-    private bool AreModifiersPressed(ModifierKeys requiredModifiers)
+    private static bool AreModifiersPressed(ModifierKeys required, ModifierKeys pressed) =>
+        (pressed & required) == required;
+
+    private static ModifierKeys GetPressedModifiers()
     {
-        if (requiredModifiers.HasFlag(ModifierKeys.Control) &&
-            !IsKeyDown(0x11))
-            return false;
-
-        if (requiredModifiers.HasFlag(ModifierKeys.Alt) &&
-            !IsKeyDown(0x12))
-            return false;
-
-        if (requiredModifiers.HasFlag(ModifierKeys.Shift) &&
-            !IsKeyDown(0x10))
-            return false;
-
-        if (requiredModifiers.HasFlag(ModifierKeys.Windows) &&
-            !IsKeyDown(0x5B) && !IsKeyDown(0x5C))
-            return false;
-
-        return true;
+        var modifiers = ModifierKeys.None;
+        if (IsKeyDown(0x11)) modifiers |= ModifierKeys.Control;
+        if (IsKeyDown(0x12)) modifiers |= ModifierKeys.Alt;
+        if (IsKeyDown(0x10)) modifiers |= ModifierKeys.Shift;
+        if (IsKeyDown(0x5B) || IsKeyDown(0x5C)) modifiers |= ModifierKeys.Windows;
+        return modifiers;
     }
 
     private static ModifierKeys ParseModifiers(string modifiers)
@@ -343,80 +340,6 @@ public class HotkeyService : IDisposable
 
     private static bool IsKeyDown(int vkCode) =>
         (GetAsyncKeyState(vkCode) & 0x8000) != 0;
-
-    private void CaptureActivePhysicalModifierKeys(ModifierKeys modifiers)
-    {
-        _activePhysicalModifierKeys.Clear();
-
-        if (modifiers.HasFlag(ModifierKeys.Control))
-        {
-            if (IsKeyDown(0xA2))
-                _activePhysicalModifierKeys.Add(Key.LeftCtrl);
-            if (IsKeyDown(0xA3))
-                _activePhysicalModifierKeys.Add(Key.RightCtrl);
-        }
-
-        if (modifiers.HasFlag(ModifierKeys.Alt))
-        {
-            if (IsKeyDown(0xA4))
-                _activePhysicalModifierKeys.Add(Key.LeftAlt);
-            if (IsKeyDown(0xA5))
-                _activePhysicalModifierKeys.Add(Key.RightAlt);
-        }
-
-        if (modifiers.HasFlag(ModifierKeys.Shift))
-        {
-            if (IsKeyDown(0xA0))
-                _activePhysicalModifierKeys.Add(Key.LeftShift);
-            if (IsKeyDown(0xA1))
-                _activePhysicalModifierKeys.Add(Key.RightShift);
-        }
-
-        if (modifiers.HasFlag(ModifierKeys.Windows))
-        {
-            if (IsKeyDown(0x5B))
-                _activePhysicalModifierKeys.Add(Key.LWin);
-            if (IsKeyDown(0x5C))
-                _activePhysicalModifierKeys.Add(Key.RWin);
-        }
-    }
-
-    private void QueueModifierKeyUpSuppression(IEnumerable<Key> activePhysicalModifierKeys, ModifierKeys modifiers, Key releaseKey)
-    {
-        foreach (var key in activePhysicalModifierKeys.Where(IsModifierKey))
-            _pendingModifierKeyUpsToSuppress.Add(key);
-
-        // Fallback: if no physical side was captured, keep previous behavior for reliability.
-        if (_pendingModifierKeyUpsToSuppress.Count == 0)
-        {
-            if (modifiers.HasFlag(ModifierKeys.Control))
-            {
-                _pendingModifierKeyUpsToSuppress.Add(Key.LeftCtrl);
-                _pendingModifierKeyUpsToSuppress.Add(Key.RightCtrl);
-            }
-
-            if (modifiers.HasFlag(ModifierKeys.Alt))
-            {
-                _pendingModifierKeyUpsToSuppress.Add(Key.LeftAlt);
-                _pendingModifierKeyUpsToSuppress.Add(Key.RightAlt);
-            }
-
-            if (modifiers.HasFlag(ModifierKeys.Shift))
-            {
-                _pendingModifierKeyUpsToSuppress.Add(Key.LeftShift);
-                _pendingModifierKeyUpsToSuppress.Add(Key.RightShift);
-            }
-
-            if (modifiers.HasFlag(ModifierKeys.Windows))
-            {
-                _pendingModifierKeyUpsToSuppress.Add(Key.LWin);
-                _pendingModifierKeyUpsToSuppress.Add(Key.RWin);
-            }
-        }
-
-        if (IsModifierKey(releaseKey))
-            _pendingModifierKeyUpsToSuppress.Remove(releaseKey);
-    }
 
     private void EnqueueCallback(Action callback)
     {

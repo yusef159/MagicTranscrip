@@ -10,6 +10,7 @@ public class AppSettings
     public string ProfessionalHotkeyKey { get; set; } = "P";
     public string QuestionHotkeyModifiers { get; set; } = "Ctrl+Alt";
     public string QuestionHotkeyKey { get; set; } = "Q";
+    public bool MuteSpokenAnswers { get; set; } = false;
     public bool EnableCleanup { get; set; } = false;
     public bool AutoPaste { get; set; } = true;
     public int MicrophoneDeviceIndex { get; set; } = 0;
