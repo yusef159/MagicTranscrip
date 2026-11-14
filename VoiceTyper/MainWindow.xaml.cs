@@ -15,6 +15,7 @@ public partial class MainWindow : Window
 {
     private const string LightThemeResourceKey = "VTThemeLight";
     private const string DarkThemeResourceKey = "VTThemeDark";
+    private const int PromptHistoryBatchSize = 10;
 
     private readonly SettingsService _settingsService;
     private readonly WordUsageService _wordUsageService;
@@ -23,13 +24,18 @@ public partial class MainWindow : Window
     private string _capturedTranscriptKey = "";
     private string _capturedProfessionalModifiers = "";
     private string _capturedProfessionalKey = "";
+    private string _capturedQuestionModifiers = "";
+    private string _capturedQuestionKey = "";
     private readonly ObservableCollection<CustomHotkeySetting> _customHotkeys = new();
     private readonly ObservableCollection<SnippetSetting> _snippets = new();
     private readonly ObservableCollection<TransformSetting> _transforms = new();
     private readonly ObservableCollection<PromptHistoryDayViewModel> _promptHistoryDays = new();
+    private IReadOnlyList<PromptHistoryEntry> _promptHistoryEntries = Array.Empty<PromptHistoryEntry>();
+    private int _visiblePromptHistoryCount;
     private ResourceDictionary? _activeThemeDictionary;
 
     public event Action<AppSettings>? SettingsSaved;
+    public event Action<bool>? HotkeyCaptureChanged;
 
     public MainWindow(SettingsService settingsService, WordUsageService wordUsageService, AppSettings settings)
     {
@@ -62,6 +68,10 @@ public partial class MainWindow : Window
         _capturedProfessionalModifiers = _settings.ProfessionalHotkeyModifiers;
         _capturedProfessionalKey = _settings.ProfessionalHotkeyKey;
         ProfessionalHotkeyBox.Text = FormatHotkey(_capturedProfessionalModifiers, _capturedProfessionalKey);
+
+        _capturedQuestionModifiers = _settings.QuestionHotkeyModifiers;
+        _capturedQuestionKey = _settings.QuestionHotkeyKey;
+        QuestionHotkeyBox.Text = FormatHotkey(_capturedQuestionModifiers, _capturedQuestionKey);
 
         _customHotkeys.Clear();
         foreach (var customHotkey in _settings.CustomHotkeys ?? Enumerable.Empty<CustomHotkeySetting>())
@@ -156,24 +166,46 @@ public partial class MainWindow : Window
         targetBox.Text = FormatHotkey(modifiers, keyText);
     }
 
+    private void QuestionHotkeyBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        CaptureHotkey(e, value => _capturedQuestionModifiers = value,
+            value => _capturedQuestionKey = value, QuestionHotkeyBox);
+    }
+
+    private void QuestionHotkeyBox_GotFocus(object sender, RoutedEventArgs e)
+    {
+        HotkeyCaptureChanged?.Invoke(true);
+        QuestionHotkeyBox.Text = "Press a key combination...";
+    }
+
+    private void QuestionHotkeyBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        HotkeyCaptureChanged?.Invoke(false);
+        QuestionHotkeyBox.Text = FormatHotkey(_capturedQuestionModifiers, _capturedQuestionKey);
+    }
+
     private void TranscriptHotkeyBox_GotFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(true);
         TranscriptHotkeyBox.Text = "Press a key combination...";
     }
 
     private void TranscriptHotkeyBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         if (TranscriptHotkeyBox.Text == "Press a key combination...")
             TranscriptHotkeyBox.Text = FormatHotkey(_capturedTranscriptModifiers, _capturedTranscriptKey);
     }
 
     private void ProfessionalHotkeyBox_GotFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(true);
         ProfessionalHotkeyBox.Text = "Press a key combination...";
     }
 
     private void ProfessionalHotkeyBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         if (ProfessionalHotkeyBox.Text == "Press a key combination...")
             ProfessionalHotkeyBox.Text = FormatHotkey(_capturedProfessionalModifiers, _capturedProfessionalKey);
     }
@@ -238,12 +270,14 @@ public partial class MainWindow : Window
 
     private void CustomHotkeyBox_GotFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(true);
         if (sender is WpfTextBox box)
             box.Text = "Press a key combination...";
     }
 
     private void CustomHotkeyBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         if (sender is WpfTextBox { DataContext: CustomHotkeySetting hotkey } box &&
             box.Text == "Press a key combination...")
         {
@@ -271,12 +305,14 @@ public partial class MainWindow : Window
 
     private void TransformHotkeyBox_GotFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(true);
         if (sender is WpfTextBox box)
             box.Text = "Press a key combination...";
     }
 
     private void TransformHotkeyBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         if (sender is WpfTextBox { DataContext: TransformSetting transform } box &&
             box.Text == "Press a key combination...")
         {
@@ -363,31 +399,48 @@ public partial class MainWindow : Window
 
     private void UpdatePromptHistory(IReadOnlyList<PromptHistoryEntry> entries)
     {
-        _promptHistoryDays.Clear();
-        PromptHistoryEmptyText.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (entries.Count == 0)
+        var sortedEntries = entries.OrderByDescending(entry => entry.Timestamp).ToList();
+        if (_promptHistoryEntries.Count == sortedEntries.Count &&
+            _promptHistoryEntries.Zip(sortedEntries).All(pair =>
+                pair.First.Timestamp == pair.Second.Timestamp && pair.First.Prompt == pair.Second.Prompt))
             return;
 
-        foreach (var dayGroup in entries
-                     .OrderByDescending(entry => entry.Timestamp)
-                     .GroupBy(entry => entry.Timestamp.Date))
-        {
-            var day = new PromptHistoryDayViewModel
-            {
-                DateLabel = dayGroup.Key.ToString("dddd, MMM d, yyyy")
-            };
+        _promptHistoryEntries = sortedEntries;
+        _visiblePromptHistoryCount = 0;
+        _promptHistoryDays.Clear();
+        PromptHistoryEmptyText.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        LoadNextPromptHistoryBatch();
+    }
 
-            foreach (var entry in dayGroup.OrderByDescending(item => item.Timestamp))
+    private void LoadOlderPromptHistory_Click(object sender, RoutedEventArgs e)
+    {
+        LoadNextPromptHistoryBatch();
+    }
+
+    private void LoadNextPromptHistoryBatch()
+    {
+        var batchEnd = Math.Min(_visiblePromptHistoryCount + PromptHistoryBatchSize, _promptHistoryEntries.Count);
+        for (var index = _visiblePromptHistoryCount; index < batchEnd; index++)
+        {
+            var entry = _promptHistoryEntries[index];
+            if (index == 0 || _promptHistoryEntries[index - 1].Timestamp.Date != entry.Timestamp.Date)
             {
-                day.Entries.Add(new PromptHistoryEntryViewModel
+                _promptHistoryDays.Add(new PromptHistoryDayViewModel
                 {
-                    TimeLabel = entry.Timestamp.ToString("h:mm tt"),
-                    Prompt = entry.Prompt
+                    DateLabel = entry.Timestamp.ToString("dddd, MMM d, yyyy")
                 });
             }
 
-            _promptHistoryDays.Add(day);
+            _promptHistoryDays[^1].Entries.Add(new PromptHistoryEntryViewModel
+            {
+                TimeLabel = entry.Timestamp.ToString("h:mm tt"),
+                Prompt = entry.Prompt
+            });
         }
+
+        _visiblePromptHistoryCount = batchEnd;
+        LoadOlderPromptHistoryButton.Visibility = batchEnd < _promptHistoryEntries.Count
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private static string FormatWordLabel(int words)
@@ -453,10 +506,28 @@ public partial class MainWindow : Window
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
+        var otherHotkeys = new List<(string Modifiers, string Key)>
+        {
+            (_capturedTranscriptModifiers, _capturedTranscriptKey),
+            (_capturedProfessionalModifiers, _capturedProfessionalKey)
+        };
+        otherHotkeys.AddRange(_customHotkeys.Where(h => h.Enabled).Select(h => (h.HotkeyModifiers, h.HotkeyKey)));
+        otherHotkeys.AddRange(_transforms.Where(h => h.Enabled).Select(h => (h.HotkeyModifiers, h.HotkeyKey)));
+        if (otherHotkeys.Any(h => HotkeyService.HotkeysConflict(
+            _capturedQuestionModifiers, _capturedQuestionKey, h.Modifiers, h.Key)))
+        {
+            System.Windows.MessageBox.Show(this,
+                "Choose a question hotkey that does not overlap another hotkey.",
+                "Hotkey conflict", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
         _settings.HotkeyModifiers = _capturedTranscriptModifiers;
         _settings.HotkeyKey = _capturedTranscriptKey;
         _settings.ProfessionalHotkeyModifiers = _capturedProfessionalModifiers;
         _settings.ProfessionalHotkeyKey = _capturedProfessionalKey;
+        _settings.QuestionHotkeyModifiers = _capturedQuestionModifiers;
+        _settings.QuestionHotkeyKey = _capturedQuestionKey;
         _settings.MicrophoneDeviceIndex = MicrophoneCombo.SelectedIndex >= 0 ? MicrophoneCombo.SelectedIndex : 0;
         _settings.AutoPaste = AutoPasteCheck.IsChecked == true;
         _settings.CustomHotkeys = _customHotkeys
@@ -497,17 +568,20 @@ public partial class MainWindow : Window
 
         _settingsService.Save(_settings);
         SettingsSaved?.Invoke(_settings);
+        HotkeyCaptureChanged?.Invoke(false);
         Hide();
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         LoadIntoUi();
         Hide();
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        HotkeyCaptureChanged?.Invoke(false);
         e.Cancel = true;
         LoadIntoUi();
         Hide();

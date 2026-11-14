@@ -9,7 +9,8 @@ namespace VoiceTyper.Services;
 public enum TranscriptMode
 {
     Normal,
-    Professional
+    Professional,
+    Question
 }
 
 public class CustomHotkeyBinding
@@ -56,6 +57,8 @@ public class HotkeyService : IDisposable
     public ModifierKeys Modifiers { get; set; } = ModifierKeys.Control | ModifierKeys.Alt;
     public Key ProfessionalTriggerKey { get; set; } = Key.P;
     public ModifierKeys ProfessionalModifiers { get; set; } = ModifierKeys.Control | ModifierKeys.Alt;
+    public Key QuestionTriggerKey { get; private set; } = Key.None;
+    public ModifierKeys QuestionModifiers { get; private set; }
     public bool Enabled { get; set; } = true;
 
     public event Action<TranscriptMode>? RecordingStarted;
@@ -99,6 +102,23 @@ public class HotkeyService : IDisposable
             })
             .Where(binding => binding.TriggerKey != Key.None)
             .ToList();
+    }
+
+    public void UpdateQuestionHotkey(string modifiers, string key)
+    {
+        QuestionModifiers = ParseModifiers(modifiers);
+        QuestionTriggerKey = ParseKey(key, Key.None);
+    }
+
+    public static bool HotkeysConflict(string modifiers, string key, string otherModifiers, string otherKey)
+    {
+        var parsedKey = ParseKey(key, Key.None);
+        if (parsedKey == Key.None || parsedKey != ParseKey(otherKey, Key.None))
+            return false;
+        var first = ParseModifiers(modifiers);
+        var second = ParseModifiers(otherModifiers);
+        // Matching allows held extra modifiers; a subset shortcut masks the other.
+        return (first & second) == first || (first & second) == second;
     }
 
     public void UpdateTransforms(IEnumerable<TransformSetting>? transforms)
@@ -221,6 +241,14 @@ public class HotkeyService : IDisposable
             mode = TranscriptMode.Professional;
             customHotkey = null;
             modifiers = ProfessionalModifiers;
+            return true;
+        }
+
+        if (key == QuestionTriggerKey && QuestionTriggerKey != Key.None && AreModifiersPressed(QuestionModifiers))
+        {
+            mode = TranscriptMode.Question;
+            customHotkey = null;
+            modifiers = QuestionModifiers;
             return true;
         }
 

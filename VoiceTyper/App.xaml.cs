@@ -25,9 +25,15 @@ public partial class App : Application
     private TranscriptCleanupService _cleanupService = null!;
     private TextInsertionService _textInsertion = null!;
     private WordUsageService _wordUsageService = null!;
+    private QuestionAnswerService _questionAnswerService = null!;
+    private readonly SpokenAnswerPlaybackService _answerPlayback = new();
+    private readonly object _answerSync = new();
+    private CancellationTokenSource? _answerCancellation;
+    private volatile bool _exiting;
     private TrayIconService _trayIcon = null!;
     private MainWindow _settingsWindow = null!;
-    private bool _processing;
+    private volatile bool _processing;
+    private volatile bool _recordingActive;
     private TranscriptMode _currentTranscriptMode = TranscriptMode.Normal;
     private string _currentCustomInstruction = "";
     private readonly SemaphoreSlim _realtimeStartLock = new(1, 1);
@@ -49,6 +55,7 @@ public partial class App : Application
         _cleanupService = new TranscriptCleanupService();
         _textInsertion = new TextInsertionService();
         _wordUsageService = new WordUsageService();
+        _questionAnswerService = new QuestionAnswerService();
 
         _trayIcon = new TrayIconService();
         _trayIcon.SettingsRequested += ShowSettings;
@@ -66,6 +73,9 @@ public partial class App : Application
             _settings.ProfessionalHotkeyKey);
         _hotkeyService.UpdateCustomHotkeys(_settings.CustomHotkeys);
         _hotkeyService.UpdateTransforms(_settings.Transforms);
+        ConfigureQuestionHotkey(_settings);
+        _settingsWindow.HotkeyCaptureChanged += capturing =>
+            _hotkeyService.Enabled = !capturing && _settings.DictationEnabled;
         _hotkeyService.Enabled = _settings.DictationEnabled;
         _hotkeyService.RecordingStarted += OnBuiltInRecordingStarted;
         _hotkeyService.RecordingStopped += OnBuiltInRecordingStopped;
@@ -98,17 +108,15 @@ public partial class App : Application
 
     private void OnBuiltInRecordingStarted(TranscriptMode mode)
     {
-        _currentCustomInstruction = "";
         OnRecordingStarted(mode);
     }
 
     private void OnCustomRecordingStarted(CustomHotkeyBinding customHotkey)
     {
-        _currentCustomInstruction = customHotkey.Instruction;
-        OnRecordingStarted(TranscriptMode.Normal);
+        OnRecordingStarted(TranscriptMode.Normal, customHotkey.Instruction);
     }
 
-    private void OnRecordingStarted(TranscriptMode mode)
+    private void OnRecordingStarted(TranscriptMode mode, string customInstruction = "")
     {
         Console.WriteLine($"[VoiceTyper] OnRecordingStarted fired ({mode})");
         if (_processing)
@@ -118,15 +126,19 @@ public partial class App : Application
         }
 
         _currentTranscriptMode = mode;
+        _currentCustomInstruction = customInstruction;
+        CancelSpokenAnswer();
 
         try
         {
             _audioRecorder.StartRecording();
+            _recordingActive = true;
             Console.WriteLine("[VoiceTyper] Recording started");
             Dispatcher.BeginInvoke(() =>
             {
                 _trayIcon.SetRecording(true);
-                _trayIcon.SetStatus("VoiceTyper - Recording...");
+                _trayIcon.SetStatus(mode == TranscriptMode.Question
+                    ? "VoiceTyper - Listening to your question..." : "VoiceTyper - Recording...");
             });
             _feedbackSounds.PlayRecording();
 
@@ -148,19 +160,19 @@ public partial class App : Application
 
     private void OnCustomRecordingStopped(CustomHotkeyBinding customHotkey)
     {
-        _currentCustomInstruction = customHotkey.Instruction;
         OnRecordingStopped(TranscriptMode.Normal);
     }
 
     private async void OnRecordingStopped(TranscriptMode mode)
     {
         Console.WriteLine($"[VoiceTyper] OnRecordingStopped fired ({mode})");
-        if (_processing)
+        if (_processing || !_recordingActive)
         {
             Console.WriteLine("[VoiceTyper] Skipped — still processing");
             return;
         }
         _processing = true;
+        _recordingActive = false;
         _currentTranscriptMode = mode;
 
         try
@@ -194,6 +206,14 @@ public partial class App : Application
                 Console.WriteLine("[VoiceTyper] Transcript was empty");
                 Dispatcher.Invoke(() =>
                     _trayIcon.ShowNotification("VoiceTyper", "Transcription returned empty text.", ToolTipIcon.Warning));
+                return;
+            }
+
+            if (mode == TranscriptMode.Question)
+            {
+                // Questions bypass snippets, rewriting, clipboard insertion, and
+                // dictation word counts. The answer has its own cancellable task.
+                StartSpokenAnswer(transcript);
                 return;
             }
 
@@ -271,8 +291,114 @@ public partial class App : Application
         }
     }
 
+    private void ConfigureQuestionHotkey(AppSettings settings)
+    {
+        var others = new List<(string Modifiers, string Key)>
+        {
+            (settings.HotkeyModifiers, settings.HotkeyKey),
+            (settings.ProfessionalHotkeyModifiers, settings.ProfessionalHotkeyKey)
+        };
+        others.AddRange(settings.CustomHotkeys.Where(h => h.Enabled).Select(h => (h.HotkeyModifiers, h.HotkeyKey)));
+        others.AddRange(settings.Transforms.Where(h => h.Enabled).Select(h => (h.HotkeyModifiers, h.HotkeyKey)));
+        if (others.Any(h => HotkeyService.HotkeysConflict(
+            settings.QuestionHotkeyModifiers, settings.QuestionHotkeyKey, h.Modifiers, h.Key)))
+        {
+            // Existing installations may already use the new default shortcut.
+            // Keep their shortcut working until they choose a question shortcut.
+            _hotkeyService.UpdateQuestionHotkey("", "");
+            _trayIcon.ShowNotification("VoiceTyper",
+                "The question hotkey overlaps an existing shortcut. Choose a different one in Settings.", ToolTipIcon.Warning);
+            return;
+        }
+        _hotkeyService.UpdateQuestionHotkey(settings.QuestionHotkeyModifiers, settings.QuestionHotkeyKey);
+    }
+
+    private void CancelSpokenAnswer()
+    {
+        lock (_answerSync)
+        {
+            _answerCancellation?.Cancel();
+            _answerCancellation = null;
+        }
+    }
+
+    private void StartSpokenAnswer(string question)
+    {
+        CancelSpokenAnswer();
+        var cancellation = new CancellationTokenSource();
+        lock (_answerSync) _answerCancellation = cancellation;
+        _ = RunSpokenAnswerAsync(question, cancellation);
+    }
+
+    private void SetAnswerStatus(CancellationTokenSource cancellation, string status)
+    {
+        if (_exiting)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            lock (_answerSync)
+            {
+                if (!_exiting && ReferenceEquals(_answerCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                    _trayIcon.SetStatus(status);
+            }
+        });
+    }
+
+    private async Task RunSpokenAnswerAsync(string question, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        try
+        {
+            SetAnswerStatus(cancellation, "VoiceTyper - Thinking of a short answer...");
+            var answer = await _questionAnswerService.AnswerAsync(question, token);
+            token.ThrowIfCancellationRequested();
+            SetAnswerStatus(cancellation, "VoiceTyper - Preparing spoken answer...");
+            var audio = await _questionAnswerService.CreateSpeechAsync(answer, token);
+            token.ThrowIfCancellationRequested();
+            SetAnswerStatus(cancellation, "VoiceTyper - Speaking answer (AI voice)...");
+            await _answerPlayback.PlayAsync(audio, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!_exiting)
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    lock (_answerSync)
+                    {
+                        if (ReferenceEquals(_answerCancellation, cancellation) && !token.IsCancellationRequested)
+                            _trayIcon.ShowNotification("VoiceTyper", $"Spoken answer error: {ex.Message}", ToolTipIcon.Error);
+                    }
+                });
+            }
+        }
+        finally
+        {
+            lock (_answerSync)
+            {
+                if (ReferenceEquals(_answerCancellation, cancellation))
+                    _answerCancellation = null;
+                cancellation.Dispose();
+            }
+            if (!_exiting)
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    lock (_answerSync)
+                    {
+                        if (!_exiting && _answerCancellation is null && !_recordingActive && !_processing)
+                            _trayIcon.SetStatus("VoiceTyper - Ready");
+                    }
+                });
+            }
+        }
+    }
+
     private void OnDictationToggled(bool enabled)
     {
+        if (!enabled)
+            CancelSpokenAnswer();
         try
         {
             _audioRecorder.SetCaptureEnabled(enabled);
@@ -298,6 +424,8 @@ public partial class App : Application
             settings.ProfessionalHotkeyKey);
         _hotkeyService.UpdateCustomHotkeys(settings.CustomHotkeys);
         _hotkeyService.UpdateTransforms(settings.Transforms);
+        ConfigureQuestionHotkey(settings);
+        CancelSpokenAnswer();
         _hotkeyService.Enabled = false;
         try
         {
@@ -325,6 +453,7 @@ public partial class App : Application
         }
 
         _processing = true;
+        CancelSpokenAnswer();
         try
         {
             _feedbackSounds.PlayTransform();
@@ -423,6 +552,7 @@ public partial class App : Application
         Dispatcher.Invoke(() =>
         {
             PrepareSettingsWindowForDisplay();
+            _settingsWindow.UpdateWordUsage(_wordUsageService.GetSnapshot());
             _settingsWindow.Show();
             _settingsWindow.Activate();
         });
@@ -460,9 +590,12 @@ public partial class App : Application
 
     private void ExitApp()
     {
+        _exiting = true;
+        CancelSpokenAnswer();
         _hotkeyService.Dispose();
         _audioRecorder.Dispose();
         _feedbackSounds.Dispose();
+        _questionAnswerService.Dispose();
         _trayIcon.Dispose();
         Shutdown();
     }

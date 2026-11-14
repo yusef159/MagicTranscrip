@@ -8,6 +8,8 @@ public class AppSettings
     public string HotkeyKey { get; set; } = "Space";
     public string ProfessionalHotkeyModifiers { get; set; } = "Ctrl+Alt";
     public string ProfessionalHotkeyKey { get; set; } = "P";
+    public string QuestionHotkeyModifiers { get; set; } = "Ctrl+Alt";
+    public string QuestionHotkeyKey { get; set; } = "Q";
     public bool EnableCleanup { get; set; } = false;
     public bool AutoPaste { get; set; } = true;
     public int MicrophoneDeviceIndex { get; set; } = 0;
