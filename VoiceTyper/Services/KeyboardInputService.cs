@@ -7,6 +7,13 @@ namespace VoiceTyper.Services;
 
 internal sealed class KeyboardInputService
 {
+    // Identify only our synthetic events; Logitech/remapping software also
+    // injects keys, and must remain eligible to activate configured hotkeys.
+    internal static readonly UIntPtr InputMarker = new(0x56545950u);
+
+    internal static bool IsOwnInput(bool injected, UIntPtr extraInfo) =>
+        injected && extraInfo == InputMarker;
+
     private readonly Func<ModifierKeys> _getModifiers;
     private readonly Action<Input[]> _send;
 
@@ -61,7 +68,12 @@ internal sealed class KeyboardInputService
     private static Input KeyInput(ushort key, bool up = false) => new()
     {
         Type = 1,
-        Data = new InputData { Keyboard = new KeyboardInput { VirtualKey = key, Flags = up ? 2u : 0u } }
+        Data = new InputData { Keyboard = new KeyboardInput
+        {
+            VirtualKey = key,
+            Flags = up ? 2u : 0u,
+            ExtraInfo = InputMarker
+        } }
     };
 
     private static void SendNative(Input[] inputs)

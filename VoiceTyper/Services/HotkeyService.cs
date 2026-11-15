@@ -44,8 +44,9 @@ public class HotkeyService : IDisposable
     private bool _isRecording;
     private TranscriptMode _activeMode = TranscriptMode.Normal;
     private Key _activeTriggerKey = Key.None;
+    private bool _activeTriggerIsInjected;
     private CustomHotkeyBinding? _activeCustomHotkey;
-    private readonly HashSet<Key> _suppressedTriggerKeys = new();
+    private readonly HashSet<(Key Key, bool Injected)> _suppressedTriggerKeys = new();
     private List<CustomHotkeyBinding> _customHotkeys = new();
     private List<TransformHotkeyBinding> _transforms = new();
     private readonly BlockingCollection<Action> _callbackQueue = new();
@@ -159,13 +160,14 @@ public class HotkeyService : IDisposable
             bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             bool isKeyUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             bool isInjected = (keyboardData.flags & LLKHF_INJECTED) != 0;
+            bool isOwnInput = KeyboardInputService.IsOwnInput(isInjected, keyboardData.dwExtraInfo);
 
             // Only query modifiers for a new trigger. A low-level hook runs before
             // Windows updates the asynchronous state of the current key event.
-            var pressedModifiers = isKeyDown && !isInjected && Enabled && !_isRecording &&
-                !IsModifierKey(key) && !_suppressedTriggerKeys.Contains(key)
+            var pressedModifiers = isKeyDown && !isOwnInput && Enabled && !_isRecording &&
+                !IsModifierKey(key) && !_suppressedTriggerKeys.Contains((key, isInjected))
                 ? GetPressedModifiers() : ModifierKeys.None;
-            if (ProcessKeyEvent(key, isKeyDown, isKeyUp, isInjected, pressedModifiers))
+            if (ProcessKeyEvent(key, isKeyDown, isKeyUp, isInjected, pressedModifiers, isOwnInput))
                 return (IntPtr)1;
         }
 
@@ -175,22 +177,24 @@ public class HotkeyService : IDisposable
     // Returns true only for trigger events whose corresponding press/release
     // belongs to us. Modifier presses and releases must both reach Windows.
     internal bool ProcessKeyEvent(Key key, bool isKeyDown, bool isKeyUp,
-        bool isInjected, ModifierKeys pressedModifiers)
+        bool isInjected, ModifierKeys pressedModifiers, bool isOwnInput = false)
     {
-        // Clipboard shortcuts and other injected input must not start/stop recording
-        // or consume the pending release of a physically held trigger.
-        if (isInjected)
+        // Ignore our tagged copy/paste/menu-mask input, not all injected input.
+        // External mouse/keyboard remaps must still be able to use the hotkeys.
+        if (isOwnInput)
             return false;
 
         if (isKeyUp)
         {
-            var suppressed = _suppressedTriggerKeys.Remove(key);
-            if (_isRecording && (key == _activeTriggerKey || IsModifierKey(key)))
+            var suppressed = _suppressedTriggerKeys.Remove((key, isInjected));
+            if (_isRecording && isInjected == _activeTriggerIsInjected &&
+                (key == _activeTriggerKey || IsModifierKey(key)))
             {
                 _isRecording = false;
                 var activeMode = _activeMode;
                 _activeMode = TranscriptMode.Normal;
                 _activeTriggerKey = Key.None;
+                _activeTriggerIsInjected = false;
                 var activeCustomHotkey = _activeCustomHotkey;
                 _activeCustomHotkey = null;
                 if (activeCustomHotkey is not null)
@@ -204,7 +208,7 @@ public class HotkeyService : IDisposable
 
         // A modifier released first stops recording, but its trigger may still be
         // held. Consume repeats until that trigger's release instead of restarting.
-        if (isKeyDown && _suppressedTriggerKeys.Contains(key))
+        if (isKeyDown && _suppressedTriggerKeys.Contains((key, isInjected)))
             return true;
 
         if (!Enabled || !isKeyDown || IsModifierKey(key) || _isRecording)
@@ -215,8 +219,9 @@ public class HotkeyService : IDisposable
             _isRecording = true;
             _activeMode = mode;
             _activeTriggerKey = key;
+            _activeTriggerIsInjected = isInjected;
             _activeCustomHotkey = customHotkey;
-            _suppressedTriggerKeys.Add(key);
+            _suppressedTriggerKeys.Add((key, isInjected));
             _maskMenu(pressedModifiers);
             if (customHotkey is not null)
                 EnqueueCallback(() => CustomRecordingStarted?.Invoke(customHotkey));
@@ -227,7 +232,7 @@ public class HotkeyService : IDisposable
 
         if (TryResolveTransformTrigger(key, pressedModifiers, out var transform))
         {
-            _suppressedTriggerKeys.Add(key);
+            _suppressedTriggerKeys.Add((key, isInjected));
             _maskMenu(pressedModifiers);
             EnqueueCallback(() => TransformTriggered?.Invoke(transform));
             return true;
