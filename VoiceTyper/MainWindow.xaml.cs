@@ -3,6 +3,10 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Windows.Media;
+using System.Windows.Threading;
+using VoiceTyper.Controls;
 using VoiceTyper.Models;
 using VoiceTyper.Services;
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
@@ -33,9 +37,14 @@ public partial class MainWindow : Window
     private IReadOnlyList<PromptHistoryEntry> _promptHistoryEntries = Array.Empty<PromptHistoryEntry>();
     private int _visiblePromptHistoryCount;
     private ResourceDictionary? _activeThemeDictionary;
+    private PopupAppearance _draftPopupAppearance = new();
+    private bool _loadingPopupControls;
+    private readonly Stopwatch _previewClock = new();
+    private readonly DispatcherTimer _previewTimer = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
 
     public event Action<AppSettings>? SettingsSaved;
     public event Action<bool>? HotkeyCaptureChanged;
+    public event Action<bool>? ThemeChanged;
 
     public MainWindow(SettingsService settingsService, WordUsageService wordUsageService, AppSettings settings)
     {
@@ -43,6 +52,7 @@ public partial class MainWindow : Window
         _settingsService = settingsService;
         _wordUsageService = wordUsageService;
         _settings = settings;
+        InitializePopupControls();
         InitializeModernShell();
         CustomHotkeysItems.ItemsSource = _customHotkeys;
         SnippetsItems.ItemsSource = _snippets;
@@ -54,8 +64,9 @@ public partial class MainWindow : Window
 
     private void InitializeModernShell()
     {
-        ThemeToggle.IsChecked = true;
-        ApplyThemeFromToggle();
+        ThemeToggle.IsChecked = _settings.DarkMode;
+        if (_activeThemeDictionary is null)
+            ApplyThemeFromToggle();
         SetVisibleSection("General");
     }
 
@@ -119,7 +130,100 @@ public partial class MainWindow : Window
             MicrophoneCombo.SelectedIndex = Math.Min(_settings.MicrophoneDeviceIndex, devices.Count - 1);
 
         AutoPasteCheck.IsChecked = _settings.AutoPaste;
+        LoadPopupControls(_settings.PopupAppearance);
     }
+
+    private void InitializePopupControls()
+    {
+        PopupSizeSlider.Maximum = PopupAppearance.MaximumSize;
+        PopupSizeSlider.Minimum = PopupAppearance.MinimumSize;
+        PopupOpacitySlider.Minimum = PopupAppearance.MinimumOpacity;
+        PopupSizeSlider.ValueChanged += (_, _) => UpdatePopupDraft();
+        PopupOpacitySlider.ValueChanged += (_, _) => UpdatePopupDraft();
+        PopupPositionCombo.SelectionChanged += (_, _) => UpdatePopupDraft();
+        _previewTimer.Tick += (_, _) => PopupPreview.DrawSweep(_previewClock.Elapsed.TotalSeconds, useAccent: false);
+        PopupPreview.IsVisibleChanged += (_, _) =>
+        {
+            if (PopupPreview.IsVisible && SystemParameters.ClientAreaAnimation)
+            {
+                _previewClock.Restart();
+                _previewTimer.Start();
+            }
+            else
+            {
+                _previewTimer.Stop();
+                _previewClock.Reset();
+            }
+        };
+    }
+
+    private void LoadPopupControls(PopupAppearance appearance)
+    {
+        _loadingPopupControls = true;
+        _draftPopupAppearance = appearance;
+        PopupSizeSlider.Value = appearance.SizePercent;
+        PopupOpacitySlider.Value = appearance.OpacityPercent;
+        PopupPositionCombo.SelectedValue = appearance.Position;
+        _loadingPopupControls = false;
+        RefreshPopupPreview();
+    }
+
+    private void UpdatePopupDraft()
+    {
+        if (_loadingPopupControls)
+            return;
+
+        _draftPopupAppearance = _draftPopupAppearance with
+        {
+            SizePercent = (int)PopupSizeSlider.Value,
+            OpacityPercent = (int)PopupOpacitySlider.Value,
+            Position = PopupPositionCombo.SelectedValue is PopupPosition position ? position : PopupPosition.BottomCenter
+        };
+        RefreshPopupPreview();
+    }
+
+    private void RefreshPopupPreview()
+    {
+        var appearance = _draftPopupAppearance;
+        var (horizontal, vertical) = WaveformCapsule.GetAlignment(appearance.Position);
+        PopupPreview.HorizontalAlignment = horizontal;
+        PopupPreview.VerticalAlignment = vertical;
+        PopupPreview.ApplyAppearance(appearance, ThemeToggle.IsChecked == true);
+        PopupPreview.DrawSweep(_previewClock.Elapsed.TotalSeconds, useAccent: false);
+
+        PopupSizeValue.Text = $"{appearance.SizePercent}%";
+        PopupOpacityValue.Text = $"{appearance.OpacityPercent}%";
+        PopupBackgroundSwatch.Background = new SolidColorBrush(PopupPreview.BackgroundColor);
+        PopupWaveformSwatch.Background = new SolidColorBrush(PopupPreview.WaveformColor);
+        PopupBackgroundValue.Text = appearance.BackgroundColor ?? "App theme";
+        PopupWaveformValue.Text = appearance.WaveformColor ?? "App theme";
+    }
+
+    private void ChoosePopupColor_Click(object sender, RoutedEventArgs e)
+    {
+        var background = sender is WpfButton { Tag: "Background" };
+        var current = background ? PopupPreview.BackgroundColor : PopupPreview.WaveformColor;
+        using var picker = new System.Windows.Forms.ColorDialog
+        {
+            FullOpen = true,
+            Color = System.Drawing.Color.FromArgb(current.R, current.G, current.B)
+        };
+        if (picker.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            SetPopupColor(background, $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}");
+    }
+
+    private void UseThemePopupColor_Click(object sender, RoutedEventArgs e) =>
+        SetPopupColor(sender is WpfButton { Tag: "Background" }, null);
+
+    private void SetPopupColor(bool background, string? color)
+    {
+        _draftPopupAppearance = background
+            ? _draftPopupAppearance with { BackgroundColor = color }
+            : _draftPopupAppearance with { WaveformColor = color };
+        RefreshPopupPreview();
+    }
+
+    private void ResetPopupAppearance_Click(object sender, RoutedEventArgs e) => LoadPopupControls(new PopupAppearance());
 
     private void TranscriptHotkeyBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
@@ -340,6 +444,13 @@ public partial class MainWindow : Window
     private void ThemeToggle_Checked(object sender, RoutedEventArgs e)
     {
         ApplyThemeFromToggle();
+        RefreshPopupPreview();
+        var darkMode = ThemeToggle.IsChecked == true;
+        if (_settings.DarkMode == darkMode)
+            return;
+
+        _settings.DarkMode = darkMode;
+        ThemeChanged?.Invoke(darkMode);
     }
 
     private void ApplyThemeFromToggle()
@@ -377,11 +488,12 @@ public partial class MainWindow : Window
 
     private void SetVisibleSection(string sectionKey)
     {
-        if (GeneralSectionPanel == null || CustomCommandsPanel == null || UsagePanel == null ||
-            SnippetsPanel == null || TransformsPanel == null)
+        if (GeneralSectionPanel == null || WaveformSectionPanel == null || CustomCommandsPanel == null ||
+            UsagePanel == null || SnippetsPanel == null || TransformsPanel == null)
             return;
 
         GeneralSectionPanel.Visibility = sectionKey == "General" ? Visibility.Visible : Visibility.Collapsed;
+        WaveformSectionPanel.Visibility = sectionKey == "Waveform" ? Visibility.Visible : Visibility.Collapsed;
         CustomCommandsPanel.Visibility = sectionKey == "Custom" ? Visibility.Visible : Visibility.Collapsed;
         UsagePanel.Visibility = sectionKey == "Usage" ? Visibility.Visible : Visibility.Collapsed;
         SnippetsPanel.Visibility = sectionKey == "Snippets" ? Visibility.Visible : Visibility.Collapsed;
@@ -530,6 +642,7 @@ public partial class MainWindow : Window
         _settings.QuestionHotkeyKey = _capturedQuestionKey;
         _settings.MicrophoneDeviceIndex = MicrophoneCombo.SelectedIndex >= 0 ? MicrophoneCombo.SelectedIndex : 0;
         _settings.AutoPaste = AutoPasteCheck.IsChecked == true;
+        _settings.PopupAppearance = _draftPopupAppearance;
         _settings.CustomHotkeys = _customHotkeys
             .Where(hotkey => !string.IsNullOrWhiteSpace(hotkey.HotkeyKey))
             .Select(hotkey => new CustomHotkeySetting

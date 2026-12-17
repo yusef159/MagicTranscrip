@@ -11,6 +11,8 @@ public class AppSettings
     public string QuestionHotkeyModifiers { get; set; } = "Ctrl+Alt";
     public string QuestionHotkeyKey { get; set; } = "Q";
     public bool MuteSpokenAnswers { get; set; } = false;
+    public bool DarkMode { get; set; } = true;
+    public PopupAppearance PopupAppearance { get; set; } = new();
     public bool EnableCleanup { get; set; } = false;
     public bool AutoPaste { get; set; } = true;
     public int MicrophoneDeviceIndex { get; set; } = 0;

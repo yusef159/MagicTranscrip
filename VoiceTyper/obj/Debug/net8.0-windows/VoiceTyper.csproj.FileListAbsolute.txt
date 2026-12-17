@@ -80,3 +80,7 @@ C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\bin\Debug\ne
 C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\bin\Debug\net8.0-windows\Assets\Sounds\transform.mp3
 C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\QuestionAnswerWindow.baml
 C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\QuestionAnswerWindow.g.cs
+C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\Controls\WaveformCapsule.baml
+C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\Controls\WaveformCapsule.g.cs
+C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\GeneratedInternalTypeHelper.g.cs
+C:\Users\yusef\Documents\Cursor Projects\MagicTranscript\VoiceTyper\obj\Debug\net8.0-windows\VoiceTyper_MarkupCompile.lref

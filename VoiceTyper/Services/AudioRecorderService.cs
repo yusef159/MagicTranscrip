@@ -10,7 +10,8 @@ namespace VoiceTyper.Services;
 /// <summary>Prepares a stopped WASAPI stream; captures audio only during a recording.</summary>
 public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
 {
-    private const int BytesPerSecond = 24000 * 2;
+    private const int SampleRate = 24000;
+    private const int BytesPerSecond = SampleRate * 2;
     private readonly object _requestSync = new();
     private readonly ConcurrentQueue<Action> _requests = new();
     private readonly AutoResetEvent _commandReady = new(false);
@@ -61,6 +62,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
 
     public event Action<byte[]>? AudioChunkAvailable;
     public double LastRecordingDurationSeconds { get; private set; }
+    internal MicrophoneSpectrum Spectrum { get; } = new(SampleRate);
 
     public static List<string> GetMicrophoneDevices()
     {
@@ -92,6 +94,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
             PrepareStream();
         _captureError = null;
         _recordedBytes = 0;
+        Spectrum.Reset();
         _client!.Start();
         _isRecording = true;
         return true;
@@ -107,6 +110,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
                 // Collect the final packet before the caller commits transcription.
                 ReadPackets();
                 _isRecording = false;
+                Spectrum.Reset();
                 _client.Reset();
             }
             catch
@@ -201,7 +205,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
             _client.Initialize(AudioClientShareMode.Shared,
                 AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.AutoConvertPcm |
                 AudioClientStreamFlags.SrcDefaultQuality,
-                100_000, 0, new WaveFormat(24000, 16, 1), Guid.Empty);
+                100_000, 0, new WaveFormat(SampleRate, 16, 1), Guid.Empty);
             _client.SetEventHandle(_audioReady.SafeWaitHandle.DangerousGetHandle());
             _capture = _client.AudioCaptureClient;
             // Deliberately do not call Start or read packets during preparation.
@@ -265,6 +269,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
             }
             finally { _capture.ReleaseBuffer(frames); }
             _recordedBytes += chunk.Length;
+            Spectrum.AddSamples(MemoryMarshal.Cast<byte, short>(chunk.AsSpan()));
             AudioChunkAvailable?.Invoke(chunk);
         }
     }
@@ -272,6 +277,7 @@ public sealed class AudioRecorderService : IDisposable, IMMNotificationClient
     private void CloseStream()
     {
         _isRecording = false;
+        Spectrum.Reset();
         if (_client is not null)
         {
             try { _client.Stop(); }

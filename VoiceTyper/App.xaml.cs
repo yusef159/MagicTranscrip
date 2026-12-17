@@ -2,6 +2,7 @@ using System.Net.Http;
 using System.IO;
 using System.Windows;
 using System.Windows.Forms;
+using System.Windows.Threading;
 using VoiceTyper.Models;
 using VoiceTyper.Services;
 using Application = System.Windows.Application;
@@ -32,7 +33,7 @@ public partial class App : Application
     private volatile bool _exiting;
     private TrayIconService _trayIcon = null!;
     private MainWindow _settingsWindow = null!;
-    private QuestionAnswerWindow _questionWindow = null!;
+    private QuestionAnswerWindow _voicePopup = null!;
     private volatile bool _processing;
     private volatile bool _recordingActive;
     private TranscriptMode _currentTranscriptMode = TranscriptMode.Normal;
@@ -65,10 +66,11 @@ public partial class App : Application
 
         _settingsWindow = new MainWindow(_settingsService, _wordUsageService, _settings);
         _settingsWindow.SettingsSaved += OnSettingsSaved;
-        _questionWindow = new QuestionAnswerWindow();
-        _questionWindow.SetMuted(_settings.MuteSpokenAnswers);
-        _questionWindow.MuteChanged += OnAnswerMuteChanged;
-        _questionWindow.Dismissed += CancelSpokenAnswer;
+        _voicePopup = new QuestionAnswerWindow(_audioRecorder.Spectrum, _settings.DarkMode, _settings.PopupAppearance);
+        _voicePopup.SetMuted(_settings.MuteSpokenAnswers);
+        _voicePopup.MuteChanged += OnAnswerMuteChanged;
+        _voicePopup.Dismissed += CancelSpokenAnswer;
+        _settingsWindow.ThemeChanged += OnThemeChanged;
 
         _hotkeyService = new HotkeyService();
         _hotkeyService.UpdateHotkeys(
@@ -141,13 +143,13 @@ public partial class App : Application
             Console.WriteLine("[VoiceTyper] Recording started");
             Dispatcher.BeginInvoke(() =>
             {
+                if (_exiting || !_settings.DictationEnabled)
+                    return;
+
                 _trayIcon.SetRecording(true);
                 _trayIcon.SetStatus(mode == TranscriptMode.Question
                     ? "VoiceTyper - Listening to your question..." : "VoiceTyper - Recording...");
-                if (mode == TranscriptMode.Question)
-                    _questionWindow.ShowListening();
-                else
-                    _questionWindow.Hide();
+                _voicePopup.ShowListening(mode == TranscriptMode.Question);
             });
             _feedbackSounds.PlayRecording();
 
@@ -161,7 +163,14 @@ public partial class App : Application
             {
                 _trayIcon.ShowNotification("VoiceTyper", $"Recording error: {ex.Message}", ToolTipIcon.Error);
                 if (mode == TranscriptMode.Question)
-                    _questionWindow.ShowError($"Recording error: {ex.Message}");
+                {
+                    _voicePopup.ShowListening(askingQuestion: true);
+                    _voicePopup.ShowError($"Recording error: {ex.Message}");
+                }
+                else
+                {
+                    _voicePopup.Hide();
+                }
             });
         }
     }
@@ -197,9 +206,8 @@ public partial class App : Application
             {
                 _trayIcon.SetRecording(false);
                 _trayIcon.SetStatus("VoiceTyper - Transcribing...");
-                if (mode == TranscriptMode.Question)
-                    _questionWindow.ShowTranscribing();
-            });
+                _voicePopup.ShowTranscribing();
+            }, DispatcherPriority.Normal);
 
             if (!hasAudio)
             {
@@ -210,7 +218,7 @@ public partial class App : Application
                 {
                     _trayIcon.ShowNotification("VoiceTyper", "Recording was empty.", ToolTipIcon.Warning);
                     if (mode == TranscriptMode.Question)
-                        _questionWindow.ShowError("No audio recorded. Hold the question hotkey and try again.");
+                        _voicePopup.ShowError("No audio recorded. Hold the question hotkey and try again.");
                 });
                 return;
             }
@@ -227,7 +235,7 @@ public partial class App : Application
                 {
                     _trayIcon.ShowNotification("VoiceTyper", "Transcription returned empty text.", ToolTipIcon.Warning);
                     if (mode == TranscriptMode.Question)
-                        _questionWindow.ShowError("No question detected. Please try again.");
+                        _voicePopup.ShowError("No question detected. Please try again.");
                 });
                 return;
             }
@@ -238,7 +246,7 @@ public partial class App : Application
                 // dictation word counts. The answer has its own cancellable task.
                 Dispatcher.Invoke(() =>
                 {
-                    if (_questionWindow.IsVisible)
+                    if (_voicePopup.IsVisible)
                         StartSpokenAnswer(transcript);
                 });
                 return;
@@ -291,7 +299,6 @@ public partial class App : Application
                 Console.WriteLine("[VoiceTyper] AutoPaste is off, skipping insertion");
             }
 
-            Dispatcher.Invoke(() => _trayIcon.SetStatus("VoiceTyper - Ready"));
             Console.WriteLine("[VoiceTyper] Done — ready for next recording");
         }
         catch (Exception ex)
@@ -304,12 +311,21 @@ public partial class App : Application
                     : $"Error: {ex.Message}";
                 _trayIcon.ShowNotification("VoiceTyper", message, ToolTipIcon.Error);
                 if (mode == TranscriptMode.Question)
-                    _questionWindow.ShowError(message);
-                _trayIcon.SetStatus("VoiceTyper - Ready");
-            });
+                    _voicePopup.ShowError(message);
+                _trayIcon.SetRecording(false);
+            }, DispatcherPriority.Normal);
         }
         finally
         {
+            if (mode != TranscriptMode.Question && !_exiting)
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    _voicePopup.Hide();
+                    _trayIcon.SetStatus("VoiceTyper - Ready");
+                }, DispatcherPriority.Normal);
+            }
+
             if (OpenAiConfiguration.TryGetApiKey(out _))
             {
                 // Re-warm next session immediately for near-instant next hotkey press.
@@ -355,12 +371,12 @@ public partial class App : Application
     {
         _settings.MuteSpokenAnswers = muted;
         // Keep an in-flight text answer running. Only speech is interrupted.
-        if (!string.IsNullOrEmpty(_questionWindow.Answer))
+        if (!string.IsNullOrEmpty(_voicePopup.Answer))
         {
             if (muted)
                 CancelSpokenAnswer();
             else
-                StartSpokenAnswer("", _questionWindow.Answer);
+                StartSpokenAnswer("", _voicePopup.Answer);
         }
         try
         {
@@ -406,12 +422,12 @@ public partial class App : Application
             if (answer is null)
             {
                 await SetAnswerStatusAsync(cancellation, "VoiceTyper - Thinking of a short answer...",
-                    () => _questionWindow.ShowThinking(question));
+                    () => _voicePopup.ShowThinking(question));
                 answer = await _questionAnswerService.AnswerAsync(question, token);
             }
             token.ThrowIfCancellationRequested();
             await SetAnswerStatusAsync(cancellation, "VoiceTyper - Preparing spoken answer...",
-                () => _questionWindow.ShowAnswer(answer));
+                () => _voicePopup.ShowAnswer(answer));
             token.ThrowIfCancellationRequested();
             if (_settings.MuteSpokenAnswers)
                 return;
@@ -432,7 +448,7 @@ public partial class App : Application
                         if (ReferenceEquals(_answerCancellation, cancellation) && !token.IsCancellationRequested)
                         {
                             _trayIcon.ShowNotification("VoiceTyper", $"Spoken answer error: {ex.Message}", ToolTipIcon.Error);
-                            _questionWindow.ShowError(ex.Message);
+                            _voicePopup.ShowError(ex.Message);
                         }
                     }
                 });
@@ -465,7 +481,7 @@ public partial class App : Application
         if (!enabled)
         {
             CancelSpokenAnswer();
-            _questionWindow.Hide();
+            _voicePopup.Hide();
         }
         try
         {
@@ -494,6 +510,8 @@ public partial class App : Application
         _hotkeyService.UpdateTransforms(settings.Transforms);
         ConfigureQuestionHotkey(settings);
         CancelSpokenAnswer();
+        _voicePopup.Hide();
+        _voicePopup.SetPopupAppearance(settings.PopupAppearance);
         _hotkeyService.Enabled = false;
         try
         {
@@ -511,6 +529,19 @@ public partial class App : Application
         _trayIcon.SetDictationEnabled(_hotkeyService.Enabled);
     }
 
+    private void OnThemeChanged(bool darkMode)
+    {
+        _voicePopup.SetTheme(darkMode);
+        try
+        {
+            _settingsService.Save(_settings);
+        }
+        catch (Exception ex)
+        {
+            _trayIcon.ShowNotification("VoiceTyper", $"Couldn't save theme preference: {ex.Message}", ToolTipIcon.Warning);
+        }
+    }
+
     private async void OnTransformTriggered(TransformHotkeyBinding transform)
     {
         Console.WriteLine($"[VoiceTyper] Transform triggered: {transform.Name}");
@@ -522,7 +553,7 @@ public partial class App : Application
 
         _processing = true;
         CancelSpokenAnswer();
-        Dispatcher.Invoke(() => _questionWindow.Hide());
+        Dispatcher.Invoke(() => _voicePopup.Hide());
         try
         {
             _feedbackSounds.PlayTransform();
@@ -661,6 +692,7 @@ public partial class App : Application
     {
         _exiting = true;
         CancelSpokenAnswer();
+        _voicePopup.Hide();
         _hotkeyService.Dispose();
         _audioRecorder.Dispose();
         _feedbackSounds.Dispose();

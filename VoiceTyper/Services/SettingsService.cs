@@ -28,6 +28,7 @@ public class SettingsService
                 settings.CustomHotkeys ??= new List<CustomHotkeySetting>();
                 settings.Snippets ??= new List<SnippetSetting>();
                 settings.Transforms ??= new List<TransformSetting>();
+                settings.PopupAppearance = (settings.PopupAppearance ?? new PopupAppearance()).Normalize();
                 return settings;
             }
         }
