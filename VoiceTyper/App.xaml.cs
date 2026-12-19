@@ -53,7 +53,7 @@ public partial class App : Application
 
         _audioRecorder = new AudioRecorderService { DeviceNumber = _settings.MicrophoneDeviceIndex };
         _audioRecorder.AudioChunkAvailable += OnAudioChunkAvailable;
-        _transcriptionService = new OpenAiTranscriptionService { LanguageHint = _settings.LanguageHint };
+        _transcriptionService = new OpenAiTranscriptionService();
         _cleanupService = new TranscriptCleanupService();
         _textInsertion = new TextInsertionService();
         _wordUsageService = new WordUsageService();
@@ -525,7 +525,6 @@ public partial class App : Application
         {
             _trayIcon.ShowNotification("VoiceTyper", $"Microphone error: {ex.Message}", ToolTipIcon.Error);
         }
-        _transcriptionService.LanguageHint = settings.LanguageHint;
         _trayIcon.SetDictationEnabled(_hotkeyService.Enabled);
     }
 

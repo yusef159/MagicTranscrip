@@ -2,6 +2,8 @@ namespace VoiceTyper.Services;
 
 public static class OpenAiConfiguration
 {
+    internal const string TextModel = "gpt-6-luna";
+
     public static bool TryGetApiKey(out string apiKey)
     {
         apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY")?.Trim() ?? string.Empty;

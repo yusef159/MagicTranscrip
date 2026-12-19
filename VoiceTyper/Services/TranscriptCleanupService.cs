@@ -58,7 +58,8 @@ public class TranscriptCleanupService
 
         var payload = new
         {
-            model = "gpt-4o-mini",
+            model = OpenAiConfiguration.TextModel,
+            reasoning_effort = "none",
             messages = new object[]
             {
                 new { role = "system", content = systemPrompt },

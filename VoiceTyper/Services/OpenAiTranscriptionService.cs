@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -9,7 +10,8 @@ namespace VoiceTyper.Services;
 public class OpenAiTranscriptionService
 {
     private const string RealtimeUrl = "wss://api.openai.com/v1/realtime?intent=transcription";
-    private const string RealtimeTranscriptionModel = "gpt-4o-mini-transcribe";
+    private const string RealtimeTranscriptionModel = "gpt-transcribe";
+    private static readonly string[] ExpectedLanguages = ["he", "ar", "en"];
     private static readonly TimeSpan FinalTranscriptTimeout = TimeSpan.FromSeconds(12);
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -27,7 +29,6 @@ public class OpenAiTranscriptionService
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource? _sessionCts;
 
-    public string? LanguageHint { get; set; }
     public event Action<string>? TranscriptDeltaReceived;
     public bool IsSessionActive => _socket?.State == WebSocketState.Open;
 
@@ -89,11 +90,9 @@ public class OpenAiTranscriptionService
     {
         var transcription = new Dictionary<string, object?>
         {
-            ["model"] = RealtimeTranscriptionModel
+            ["model"] = RealtimeTranscriptionModel,
+            ["languages"] = ExpectedLanguages
         };
-
-        if (!string.IsNullOrWhiteSpace(LanguageHint))
-            transcription["language"] = LanguageHint;
 
         var session = new Dictionary<string, object?>
         {
@@ -201,7 +200,7 @@ public class OpenAiTranscriptionService
     private async Task ReceiverLoopAsync(CancellationToken ct)
     {
         var buffer = new byte[16 * 1024];
-        var messageBuilder = new StringBuilder();
+        using var message = new MemoryStream();
 
         while (!ct.IsCancellationRequested && _socket is { State: WebSocketState.Open })
         {
@@ -209,17 +208,16 @@ public class OpenAiTranscriptionService
             if (result.MessageType == WebSocketMessageType.Close)
                 break;
 
-            messageBuilder.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+            message.Write(buffer, 0, result.Count);
             if (!result.EndOfMessage)
                 continue;
 
-            var json = messageBuilder.ToString();
-            messageBuilder.Clear();
-            ProcessServerEvent(json);
+            ProcessServerEvent(message.GetBuffer().AsMemory(0, (int)message.Length));
+            message.SetLength(0);
         }
     }
 
-    private void ProcessServerEvent(string json)
+    private void ProcessServerEvent(ReadOnlyMemory<byte> json)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -251,6 +249,7 @@ public class OpenAiTranscriptionService
                 _transcriptCompletion.TrySetResult(finalTranscript);
                 return;
             }
+            case "conversation.item.input_audio_transcription.failed":
             case "error":
             {
                 var message = root.TryGetProperty("error", out var errObj)
